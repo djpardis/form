@@ -22,6 +22,7 @@ Bind each `env.<NAME>` from Cloudflare Secrets or Variables. Runtime behavior is
 | `DB`                   | yes                       | D1 binding   | Stores accepted submissions                                  |
 | `FORM_CONFIG`          | yes                       | `[vars]`     | Per-form origin, validation, spam, and notification settings |
 | `TURNSTILE_SECRET_KEY` | when Turnstile is enabled | Worker secret | Verifies Turnstile responses                                 |
+| `STAMP_SECRET`         | when `challengeDifficulty > 0` | Worker secret | Signs proof-of-work challenges issued by `GET /challenge/:formId` (falls back to `IP_HASH_SECRET` if unset) |
 | `IP_HASH_SECRET`       | optional                  | Worker secret | Stores a salted IP hash instead of the raw IP                |
 | `RESEND_API_KEY`       | optional                  | Worker secret | Enables Resend notification emails                           |
 | `NOTIFICATION_TO`      | optional                  | `[vars]`     | Destination for accepted submission notifications            |
@@ -112,6 +113,29 @@ the expected frontend surface:
 Production hostname lists should contain only production hostnames. Keep
 `localhost` in `allowedOrigins` for local form testing, but do not include it in
 `turnstileHostnames` for production deployments.
+
+### Proof-of-work challenge
+
+Set `challengeDifficulty` on a form (recommended `14`, range `1` to `22`) to
+require an invisible single-use SHA-256 proof-of-work challenge from
+`@djpardis/stamp` without adding a visible CAPTCHA widget:
+
+```json
+{
+  "contact": {
+    "allowedOrigins": ["https://example.com"],
+    "requiredFields": ["email", "message"],
+    "challengeDifficulty": 14
+  }
+}
+```
+
+Before submitting, the page requests `GET /challenge/:formId`, solves the
+returned challenge with Web Crypto (or `@djpardis/stamp/client`), and attaches
+the solution as `challenge` in the JSON body or `FormData`. Each solved salt is
+recorded in the `stamp_nonces` D1 table so it can be redeemed only once. Set
+`STAMP_SECRET` as a Worker secret when enabling `challengeDifficulty` (if unset,
+the Worker falls back to a domain-separated key derived from `IP_HASH_SECRET`).
 
 ## Embedded form
 
@@ -259,10 +283,11 @@ they are not in `allowedOrigins`. Add the string `"localhost"` to
 
 | Method    | Path              | Auth             | Description                                        |
 | --------- | ----------------- | ---------------- | -------------------------------------------------- |
-| `GET`     | `/`               | -                | Liveness check                                     |
-| `OPTIONS` | `/submit/:formId` | origin allowlist | CORS preflight                                     |
-| `POST`    | `/submit/:formId` | origin allowlist | Validate, spam-check, store, and optionally notify |
-| `POST`    | `/:formId`        | origin allowlist | Short form of `/submit/:formId`                    |
+| `GET`     | `/`                 | -                | Liveness check                                     |
+| `GET`     | `/challenge/:formId`| origin allowlist | Issue a single-use proof-of-work challenge         |
+| `OPTIONS` | `/submit/:formId`   | origin allowlist | CORS preflight                                     |
+| `POST`    | `/submit/:formId`   | origin allowlist | Validate, spam-check, store, and optionally notify |
+| `POST`    | `/:formId`          | origin allowlist | Short form of `/submit/:formId`                    |
 
 ## Submission storage
 

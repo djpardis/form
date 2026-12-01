@@ -1,17 +1,35 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { solveChallenge } from "@djpardis/stamp/client";
 import worker from "./index";
 
 type WorkerEnv = Parameters<typeof worker.fetch>[1];
 
 class MockD1 {
   inserts: unknown[][] = [];
+  nonces = new Map<string, number>();
 
-  prepare() {
+  prepare(sql: string) {
     return {
       bind: (...values: unknown[]) => ({
         run: async () => {
+          if (sql.includes("DELETE FROM stamp_nonces")) {
+            const cutoff = Number(values[0] ?? 0);
+            for (const [salt, expiresAt] of this.nonces.entries()) {
+              if (expiresAt < cutoff) this.nonces.delete(salt);
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (sql.includes("INSERT OR IGNORE INTO stamp_nonces")) {
+            const salt = String(values[0]);
+            const expiresAt = Number(values[1]);
+            if (this.nonces.has(salt)) {
+              return { meta: { changes: 0 } };
+            }
+            this.nonces.set(salt, expiresAt);
+            return { meta: { changes: 1 } };
+          }
           this.inserts.push(values);
-          return {};
+          return { meta: { changes: 1 } };
         }
       })
     };
@@ -40,6 +58,7 @@ function baseConfig() {
       turnstile: false,
       turnstileAction: undefined as string | undefined,
       turnstileHostnames: undefined as string[] | undefined,
+      challengeDifficulty: undefined as number | undefined,
       requireBusinessEmail: undefined as boolean | undefined,
       blockedEmailDomains: undefined as string[] | undefined,
       blockedPhrases: undefined as string[] | undefined,
@@ -727,5 +746,182 @@ describe("form Worker", () => {
     const request = fetchSpy.mock.calls[0]?.[1] as RequestInit;
     const body = JSON.parse(String(request.body));
     expect(body.text).toContain("Submitted at: Jun 1, 2026, 12:11 PM PDT");
+  });
+
+  it("returns required: false from GET /challenge/:formId when challengeDifficulty is unset", async () => {
+    const { env } = makeEnv();
+
+    const response = await worker.fetch(
+      new Request("https://worker.test/challenge/contact", {
+        method: "GET",
+        headers: { origin: "https://site.test" }
+      }),
+      env
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ required: false });
+    expect(response.headers.get("access-control-allow-origin")).toBe(
+      "https://site.test"
+    );
+  });
+
+  it("rejects GET /challenge/:formId from disallowed or missing origins", async () => {
+    const { env } = makeEnv({
+      contact: { ...baseConfig().contact, challengeDifficulty: 8 }
+    });
+
+    const missingOrigin = await worker.fetch(
+      new Request("https://worker.test/challenge/contact"),
+      { ...env, STAMP_SECRET: "stamp-secret" }
+    );
+    expect(missingOrigin.status).toBe(403);
+
+    const wrongOrigin = await worker.fetch(
+      new Request("https://worker.test/challenge/contact", {
+        headers: { origin: "https://evil.test" }
+      }),
+      { ...env, STAMP_SECRET: "stamp-secret" }
+    );
+    expect(wrongOrigin.status).toBe(403);
+  });
+
+  it("issues, verifies, and enforces single-use proof-of-work challenges for JSON and FormData", async () => {
+    const { db, env } = makeEnv({
+      contact: { ...baseConfig().contact, challengeDifficulty: 8 }
+    });
+    const fullEnv = { ...env, STAMP_SECRET: "stamp-test-secret" };
+
+    // Missing challenge is treated as spam (202 without id or insert).
+    const withoutChallenge = await worker.fetch(
+      post({ email: testEmail(), message: "Hello", website: "" }),
+      fullEnv
+    );
+    expect(withoutChallenge.status).toBe(202);
+    await expect(withoutChallenge.json()).resolves.toEqual({ ok: true });
+    expect(db.inserts).toHaveLength(0);
+
+    // Fetch and solve a challenge, then submit via JSON.
+    const challengeRes = await worker.fetch(
+      new Request("https://worker.test/challenge/contact", {
+        headers: { origin: "https://site.test" }
+      }),
+      fullEnv
+    );
+    expect(challengeRes.status).toBe(200);
+    const challenge = (await challengeRes.json()) as {
+      required: true;
+      salt: string;
+      difficulty: number;
+      expires_at: number;
+      signature: string;
+    };
+    expect(challenge.required).toBe(true);
+    expect(challenge.difficulty).toBe(8);
+
+    const nonce = await solveChallenge(challenge.salt, challenge.difficulty);
+    const solution = {
+      salt: challenge.salt,
+      difficulty: challenge.difficulty,
+      expires_at: challenge.expires_at,
+      signature: challenge.signature,
+      nonce
+    };
+
+    const accepted = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "Hello with PoW",
+        website: "",
+        challenge: solution
+      }),
+      fullEnv
+    );
+    expect(accepted.status).toBe(202);
+    const acceptedBody = (await accepted.json()) as { ok: boolean; id?: string };
+    expect(acceptedBody.ok).toBe(true);
+    expect(acceptedBody.id).toBeTruthy();
+    expect(db.inserts).toHaveLength(1);
+    // Challenge field must not leak into stored fields payload.
+    expect(JSON.parse(String(db.inserts[0]?.[6]))).not.toHaveProperty("challenge");
+    expect(JSON.parse(String(db.inserts[0]?.[7]))).toMatchObject({
+      challenge: "verified"
+    });
+
+    // Replaying the same solved challenge is rejected.
+    const replay = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "Replay attempt",
+        website: "",
+        challenge: solution
+      }),
+      fullEnv
+    );
+    expect(replay.status).toBe(202);
+    await expect(replay.json()).resolves.toEqual({ ok: true });
+    expect(db.inserts).toHaveLength(1);
+
+    // FormData submission with JSON-encoded challenge string also succeeds.
+    const secondChallenge = (await (
+      await worker.fetch(
+        new Request("https://worker.test/challenge/contact", {
+          headers: { origin: "https://site.test" }
+        }),
+        fullEnv
+      )
+    ).json()) as typeof challenge;
+    const secondNonce = await solveChallenge(
+      secondChallenge.salt,
+      secondChallenge.difficulty
+    );
+    const formData = new FormData();
+    formData.append("email", testEmail());
+    formData.append("message", "Hello from FormData");
+    formData.append("website", "");
+    formData.append(
+      "challenge",
+      JSON.stringify({
+        salt: secondChallenge.salt,
+        difficulty: secondChallenge.difficulty,
+        expires_at: secondChallenge.expires_at,
+        signature: secondChallenge.signature,
+        nonce: secondNonce
+      })
+    );
+
+    const formAccepted = await worker.fetch(
+      new Request("https://worker.test/submit/contact", {
+        method: "POST",
+        headers: { origin: "https://site.test" },
+        body: formData
+      }),
+      fullEnv
+    );
+    expect(formAccepted.status).toBe(202);
+    const formAcceptedBody = (await formAccepted.json()) as {
+      ok: boolean;
+      id?: string;
+    };
+    expect(formAcceptedBody.id).toBeTruthy();
+    expect(db.inserts).toHaveLength(2);
+    expect(JSON.parse(String(db.inserts[1]?.[6]))).not.toHaveProperty("challenge");
+  });
+
+  it("rejects out-of-range challengeDifficulty in FORM_CONFIG", async () => {
+    const { env } = makeEnv({
+      contact: { ...baseConfig().contact, challengeDifficulty: 30 }
+    });
+
+    const response = await worker.fetch(
+      new Request("https://worker.test/challenge/contact", {
+        headers: { origin: "https://site.test" }
+      }),
+      env
+    );
+    expect(response.status).toBe(500);
+    await expect(response.json()).resolves.toMatchObject({
+      error: expect.stringContaining("challengeDifficulty")
+    });
   });
 });

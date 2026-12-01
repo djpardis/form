@@ -1,7 +1,14 @@
+import {
+  createChallenge as stampCreateChallenge,
+  verifyChallenge as stampVerifyChallenge,
+  MAX_DIFFICULTY
+} from "@djpardis/stamp/server";
+
 type Env = {
   DB: D1Database;
   FORM_CONFIG: string;
   TURNSTILE_SECRET_KEY?: string;
+  STAMP_SECRET?: string;
   IP_HASH_SECRET?: string;
   RESEND_API_KEY?: string;
   NOTIFICATION_TO?: string;
@@ -21,6 +28,7 @@ type FormConfig = {
   turnstile?: boolean;
   turnstileAction?: string;
   turnstileHostnames?: string[];
+  challengeDifficulty?: number;
   requireBusinessEmail?: boolean;
   blockedEmailDomains?: string[];
   notification?: EmailNotificationConfig;
@@ -40,7 +48,10 @@ type EmailNotificationConfig = {
 type ParsedSubmission = {
   fields: Record<string, string>;
   turnstileToken?: string;
+  challengeSolution?: unknown;
 };
+
+const STAMP_DOMAIN = "form-pow-v1";
 
 const DEFAULT_HONEYPOT_FIELDS = ["website", "url", "company"];
 
@@ -72,6 +83,8 @@ const RESERVED_FIELDS = new Set([
   "_subject",
   "cf-turnstile-response",
   "turnstileToken",
+  "challenge",
+  "stamp",
   "started_at",
   "submit"
 ]);
@@ -109,6 +122,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return json({ ok: true, service: "form" });
   }
 
+  if (request.method === "GET") {
+    const challengeFormId = getChallengeFormId(url);
+    if (!challengeFormId) {
+      return json({ error: "Not found" }, 404);
+    }
+    return handleChallengeRequest(request, env, challengeFormId);
+  }
+
   if (request.method !== "POST") {
     return json({ error: "Not found" }, 404);
   }
@@ -135,8 +156,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return json({ error: validation.reason }, 400, corsHeaders(request, config));
   }
 
-  const spamCheck = await checkSpam(request, env, config, submission);
+  const spamCheck = await checkSpam(request, env, formId, config, submission);
   if (!spamCheck.ok) {
+    console.warn("Submission rejected by spam check", {
+      formId,
+      reason: spamCheck.reason
+    });
     return spamAcceptedResponse(request, config);
   }
 
@@ -181,6 +206,55 @@ function getFormId(url: URL): string | undefined {
   return undefined;
 }
 
+function getChallengeFormId(url: URL): string | undefined {
+  const parts = url.pathname.split("/").filter(Boolean);
+
+  if (parts.length === 2 && parts[0] === "challenge") {
+    return parts[1];
+  }
+
+  return undefined;
+}
+
+function resolveStampSecret(env: Env): string {
+  return env.STAMP_SECRET?.trim() || env.IP_HASH_SECRET?.trim() || "";
+}
+
+async function handleChallengeRequest(
+  request: Request,
+  env: Env,
+  formId: string
+): Promise<Response> {
+  const forms = parseFormConfig(env.FORM_CONFIG);
+  const config = forms[formId];
+  if (!config) {
+    return json({ error: "Unknown form" }, 404);
+  }
+
+  const originCheck = checkOrigin(request, config);
+  if (!originCheck.ok) {
+    return json({ error: originCheck.reason }, 403, corsHeaders(request, config));
+  }
+
+  const difficulty = config.challengeDifficulty ?? 0;
+  if (difficulty <= 0) {
+    return json({ required: false }, 200, corsHeaders(request, config));
+  }
+
+  const secret = resolveStampSecret(env);
+  if (!secret) {
+    throw new ConfigError("Missing STAMP_SECRET for form challenge");
+  }
+
+  const challenge = await stampCreateChallenge({
+    secret,
+    difficulty,
+    domain: STAMP_DOMAIN
+  });
+
+  return json(challenge, 200, corsHeaders(request, config));
+}
+
 function parseFormConfig(raw: string): FormsConfig {
   let parsed: unknown;
 
@@ -223,10 +297,27 @@ function validateFormConfig(
     turnstile: optionalBoolean(config, formId, "turnstile"),
     turnstileAction: optionalString(config, formId, "turnstileAction"),
     turnstileHostnames: optionalStringArray(config, formId, "turnstileHostnames"),
+    challengeDifficulty: optionalChallengeDifficulty(config, formId, "challengeDifficulty"),
     requireBusinessEmail: optionalBoolean(config, formId, "requireBusinessEmail"),
     blockedEmailDomains: optionalStringArray(config, formId, "blockedEmailDomains"),
     notification: optionalNotification(config, formId)
   };
+}
+
+function optionalChallengeDifficulty(
+  config: Record<string, unknown>,
+  formId: string,
+  key: string
+): number | undefined {
+  const value = optionalNonNegativeInteger(config, formId, key);
+
+  if (value !== undefined && value > MAX_DIFFICULTY) {
+    throw new ConfigError(
+      `Form "${formId}" ${key} must be between 0 and ${MAX_DIFFICULTY}`
+    );
+  }
+
+  return value;
 }
 
 function optionalNotification(
@@ -401,8 +492,25 @@ async function parseSubmission(request: Request): Promise<ParsedSubmission> {
 function normalizeFields(body: Record<string, unknown>): ParsedSubmission {
   const fields: Record<string, string> = {};
   let turnstileToken: string | undefined;
+  let challengeSolution: unknown;
 
   for (const [key, value] of Object.entries(body)) {
+    if (key === "challenge" || key === "stamp") {
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed) {
+          try {
+            challengeSolution = JSON.parse(trimmed);
+          } catch {
+            challengeSolution = undefined;
+          }
+        }
+      } else if (value && typeof value === "object" && !Array.isArray(value)) {
+        challengeSolution = value;
+      }
+      continue;
+    }
+
     const stringValue = String(value ?? "").trim();
 
     if (key === "cf-turnstile-response" || key === "turnstileToken") {
@@ -415,7 +523,7 @@ function normalizeFields(body: Record<string, unknown>): ParsedSubmission {
     }
   }
 
-  return { fields, turnstileToken };
+  return { fields, turnstileToken, challengeSolution };
 }
 
 function validateSubmission(
@@ -530,21 +638,54 @@ function isTodayOrFutureDate(value: string): boolean {
 async function checkSpam(
   request: Request,
   env: Env,
+  _formId: string,
   config: FormConfig,
   submission: ParsedSubmission
-): Promise<{ ok: true; checks: Record<string, unknown> } | { ok: false }> {
+): Promise<
+  { ok: true; checks: Record<string, unknown> } | { ok: false; reason: string }
+> {
   const honeypotFields = config.honeypotFields ?? DEFAULT_HONEYPOT_FIELDS;
   const filledHoneypot = honeypotFields.find((field) => submission.fields[field]);
   if (filledHoneypot) {
-    return { ok: false };
+    return { ok: false, reason: "honeypot" };
   }
 
   if (countLinks(submission.fields) > (config.maxLinks ?? 3)) {
-    return { ok: false };
+    return { ok: false, reason: "max_links" };
   }
 
   if (containsBlockedPhrase(submission.fields, config.blockedPhrases ?? [])) {
-    return { ok: false };
+    return { ok: false, reason: "blocked_phrase" };
+  }
+
+  const requiredDifficulty = config.challengeDifficulty ?? 0;
+  if (requiredDifficulty > 0) {
+    const secret = resolveStampSecret(env);
+    if (!secret) {
+      return { ok: false, reason: "challenge_unconfigured" };
+    }
+
+    const valid = await stampVerifyChallenge({
+      secret,
+      requiredDifficulty,
+      solution: submission.challengeSolution,
+      domain: STAMP_DOMAIN,
+      consumeSalt: async (salt, expiresAt) => {
+        await env.DB.prepare("DELETE FROM stamp_nonces WHERE expires_at < ?")
+          .bind(Date.now())
+          .run();
+        const result = await env.DB.prepare(
+          "INSERT OR IGNORE INTO stamp_nonces (salt, expires_at) VALUES (?, ?)"
+        )
+          .bind(salt, expiresAt + 60_000)
+          .run();
+        return (result.meta?.changes ?? 0) > 0;
+      }
+    });
+
+    if (!valid) {
+      return { ok: false, reason: "challenge_failed" };
+    }
   }
 
   const turnstileRequired = config.turnstile ?? false;
@@ -553,7 +694,7 @@ async function checkSpam(
     | undefined;
   if (turnstileRequired) {
     if (!submission.turnstileToken || !env.TURNSTILE_SECRET_KEY) {
-      return { ok: false };
+      return { ok: false, reason: "turnstile_missing" };
     }
 
     const turnstile = await verifyTurnstile(
@@ -565,7 +706,7 @@ async function checkSpam(
     );
 
     if (!turnstile.success) {
-      return { ok: false };
+      return { ok: false, reason: "turnstile_failed" };
     }
 
     verifiedTurnstile = turnstile;
@@ -576,6 +717,7 @@ async function checkSpam(
     checks: {
       honeypot: "clear",
       linkCount: countLinks(submission.fields),
+      challenge: requiredDifficulty > 0 ? "verified" : "disabled",
       turnstile: turnstileRequired ? "verified" : "disabled",
       turnstileAction: verifiedTurnstile?.action,
       turnstileHostname: verifiedTurnstile?.hostname
@@ -828,7 +970,7 @@ function spamAcceptedResponse(
 function corsResponse(request: Request, env: Env): Response {
   const origin = request.headers.get("origin");
   const headers = new Headers({
-    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "content-type",
     "access-control-max-age": "86400"
   });

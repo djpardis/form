@@ -88,6 +88,35 @@
 
       setDateMinimums();
 
+      function hasLeadingZeroBits(bytes, bits) {
+        let remaining = bits;
+        for (let i = 0; i < bytes.length && remaining > 0; i++) {
+          if (remaining >= 8) {
+            if (bytes[i] !== 0) return false;
+            remaining -= 8;
+          } else {
+            return (bytes[i] >> (8 - remaining)) === 0;
+          }
+        }
+        return remaining <= 0;
+      }
+
+      async function solveStamp(salt, difficulty) {
+        const encoder = new TextEncoder();
+        for (let base = 0; ; base += 64) {
+          const digests = await Promise.all(
+            Array.from({ length: 64 }, (_, offset) =>
+              crypto.subtle.digest("SHA-256", encoder.encode(`${salt}:${base + offset}`))
+            )
+          );
+          for (let offset = 0; offset < 64; offset++) {
+            if (hasLeadingZeroBits(new Uint8Array(digests[offset]), difficulty)) {
+              return base + offset;
+            }
+          }
+        }
+      }
+
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         setDateMinimums();
@@ -99,9 +128,28 @@
         status.textContent = "Sending...";
 
         try {
+          const formData = new FormData(form);
+          const challengeUrl = form.action.replace(/\/submit\/([^/]+)$/, "/challenge/$1");
+          if (challengeUrl !== form.action) {
+            const challengeRes = await fetch(challengeUrl);
+            if (challengeRes.ok) {
+              const ch = await challengeRes.json();
+              if (ch && ch.required && ch.salt && ch.difficulty > 0) {
+                const nonce = await solveStamp(ch.salt, ch.difficulty);
+                formData.set("challenge", JSON.stringify({
+                  salt: ch.salt,
+                  difficulty: ch.difficulty,
+                  expires_at: ch.expires_at,
+                  signature: ch.signature,
+                  nonce
+                }));
+              }
+            }
+          }
+
           const response = await fetch(form.action, {
             method: "POST",
-            body: new FormData(form)
+            body: formData
           });
 
           if (response.ok) {

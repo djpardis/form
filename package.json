@@ -22,5 +22,8 @@
     "typescript": "latest",
     "vitest": "^4.1.6",
     "wrangler": "latest"
+  },
+  "dependencies": {
+    "@djpardis/stamp": "https://github.com/djpardis/stamp/archive/refs/tags/v0.1.1.tar.gz"
   }
 }
