@@ -7,6 +7,7 @@ type WorkerEnv = Parameters<typeof worker.fetch>[1];
 class MockD1 {
   inserts: unknown[][] = [];
   nonces = new Map<string, number>();
+  rateLimits = new Map<string, { count: number; expiresAt: number }>();
 
   prepare(sql: string) {
     return {
@@ -16,6 +17,13 @@ class MockD1 {
             const cutoff = Number(values[0] ?? 0);
             for (const [salt, expiresAt] of this.nonces.entries()) {
               if (expiresAt < cutoff) this.nonces.delete(salt);
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (sql.includes("DELETE FROM rate_limits")) {
+            const cutoff = Number(values[0] ?? 0);
+            for (const [key, entry] of this.rateLimits.entries()) {
+              if (entry.expiresAt < cutoff) this.rateLimits.delete(key);
             }
             return { meta: { changes: 0 } };
           }
@@ -30,6 +38,17 @@ class MockD1 {
           }
           this.inserts.push(values);
           return { meta: { changes: 1 } };
+        },
+        first: async () => {
+          if (sql.includes("INSERT INTO rate_limits")) {
+            const key = String(values[0]);
+            const expiresAt = Number(values[1]);
+            const existing = this.rateLimits.get(key);
+            const count = (existing?.count ?? 0) + 1;
+            this.rateLimits.set(key, { count, expiresAt });
+            return { hit_count: count };
+          }
+          return null;
         }
       })
     };
@@ -59,6 +78,13 @@ function baseConfig() {
       turnstileAction: undefined as string | undefined,
       turnstileHostnames: undefined as string[] | undefined,
       challengeDifficulty: undefined as number | undefined,
+      challengeTtlMs: undefined as number | undefined,
+      minFillMs: undefined as number | undefined,
+      quarantinePhrases: undefined as string[] | undefined,
+      quarantineOnZeroInteraction: undefined as boolean | undefined,
+      rateLimit: undefined as
+        | { maxRequests: number; windowSeconds: number }
+        | undefined,
       requireBusinessEmail: undefined as boolean | undefined,
       blockedEmailDomains: undefined as string[] | undefined,
       blockedPhrases: undefined as string[] | undefined,
@@ -922,6 +948,237 @@ describe("form Worker", () => {
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toMatchObject({
       error: expect.stringContaining("challengeDifficulty")
+    });
+  });
+
+  it("quarantines submissions faster than minFillMs without sending email and accepts slower ones", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-10T18:00:00.000Z"));
+
+    const { db, env } = makeEnv({
+      contact: {
+        ...baseConfig().contact,
+        challengeDifficulty: 8,
+        challengeTtlMs: 900_000,
+        minFillMs: 4_000
+      }
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      })
+    );
+    const fullEnv = {
+      ...env,
+      STAMP_SECRET: "stamp-test-secret",
+      RESEND_API_KEY: "re_test_key",
+      NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+      EMAIL_FROM: "PRIVATE_VERIFIED_SENDER"
+    };
+
+    const ch1 = (await (
+      await worker.fetch(
+        new Request("https://worker.test/challenge/contact", {
+          headers: { origin: "https://site.test" }
+        }),
+        fullEnv
+      )
+    ).json()) as {
+      required: true;
+      salt: string;
+      difficulty: number;
+      issued_at: number;
+      expires_at: number;
+      signature: string;
+    };
+    expect(ch1.issued_at).toBe(Date.now());
+    const nonce1 = await solveChallenge(ch1.salt, ch1.difficulty);
+
+    // Submit after only 1 second: quarantined in D1, no email sent, generic 202 without id.
+    vi.advanceTimersByTime(1_000);
+    const fastRes = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "Fast headless submit",
+        website: "",
+        challenge: { ...ch1, nonce: nonce1 }
+      }),
+      fullEnv
+    );
+    expect(fastRes.status).toBe(202);
+    await expect(fastRes.json()).resolves.toEqual({ ok: true });
+    expect(db.inserts).toHaveLength(1);
+    expect(db.inserts[0]?.[8]).toBe("quarantined");
+    expect(JSON.parse(String(db.inserts[0]?.[7]))).toMatchObject({
+      challenge: "too_fast",
+      fillMs: 1_000,
+      quarantineReasons: ["too_fast"]
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Waiting and replaying the same salt is dropped because the salt was consumed.
+    vi.advanceTimersByTime(5_000);
+    const replayRes = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "Replayed after wait",
+        website: "",
+        challenge: { ...ch1, nonce: nonce1 }
+      }),
+      fullEnv
+    );
+    expect(replayRes.status).toBe(202);
+    await expect(replayRes.json()).resolves.toEqual({ ok: true });
+    expect(db.inserts).toHaveLength(1);
+
+    // Fresh challenge submitted after minFillMs is accepted and emails normally.
+    const ch2 = (await (
+      await worker.fetch(
+        new Request("https://worker.test/challenge/contact", {
+          headers: { origin: "https://site.test" }
+        }),
+        fullEnv
+      )
+    ).json()) as typeof ch1;
+    const nonce2 = await solveChallenge(ch2.salt, ch2.difficulty);
+
+    vi.advanceTimersByTime(6_500);
+    const okRes = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "Legitimate human submit",
+        website: "",
+        challenge: { ...ch2, nonce: nonce2 }
+      }),
+      fullEnv
+    );
+    expect(okRes.status).toBe(202);
+    const okBody = (await okRes.json()) as { ok: boolean; id?: string };
+    expect(okBody.id).toBeTruthy();
+    expect(db.inserts).toHaveLength(2);
+    expect(db.inserts[1]?.[8]).toBe("accepted");
+    expect(JSON.parse(String(db.inserts[1]?.[7]))).toMatchObject({
+      challenge: "verified",
+      fillMs: 6_500
+    });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("quarantines zero-interaction submissions and quarantinePhrases while keeping them in D1", async () => {
+    const { db, env } = makeEnv({
+      contact: {
+        ...baseConfig().contact,
+        quarantineOnZeroInteraction: true,
+        quarantinePhrases: ["form outreach", "cold email"]
+      }
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("{}", { status: 200 })
+    );
+    const fullEnv = {
+      ...env,
+      RESEND_API_KEY: "re_test_key",
+      NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+      EMAIL_FROM: "PRIVATE_VERIFIED_SENDER"
+    };
+
+    // Zero keydowns + zero pastes + outreach phrase -> quarantined, interaction stripped from payload.
+    const qRes = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "We built a form outreach system like cold email.",
+        website: "",
+        interaction: { keydowns: 0, pastes: 0, focusedFields: 2 }
+      }),
+      fullEnv
+    );
+    expect(qRes.status).toBe(202);
+    await expect(qRes.json()).resolves.toEqual({ ok: true });
+    expect(db.inserts).toHaveLength(1);
+    expect(db.inserts[0]?.[8]).toBe("quarantined");
+    expect(JSON.parse(String(db.inserts[0]?.[6]))).not.toHaveProperty("interaction");
+    expect(JSON.parse(String(db.inserts[0]?.[7]))).toMatchObject({
+      interaction: { keydowns: 0, pastes: 0, focusedFields: 2 },
+      quarantineReasons: ["quarantine_phrase", "zero_interaction"]
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Pasting a clean message passes zero-interaction check.
+    const pasteRes = await worker.fetch(
+      post({
+        email: testEmail(),
+        message: "Interested in SFTP replacement for nightly CSV drops.",
+        website: "",
+        interaction: { keydowns: 0, pastes: 1, focusedFields: 2 }
+      }),
+      fullEnv
+    );
+    expect(pasteRes.status).toBe(202);
+    const pasteBody = (await pasteRes.json()) as { ok: boolean; id?: string };
+    expect(pasteBody.id).toBeTruthy();
+    expect(db.inserts[1]?.[8]).toBe("accepted");
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("records request.cf network metadata in checks", async () => {
+    const { db, env } = makeEnv();
+    const req = post({ email: testEmail(), message: "Hello", website: "" });
+    Object.defineProperty(req, "cf", {
+      value: {
+        asn: 16509,
+        asOrganization: "Amazon.com, Inc.",
+        country: "US",
+        colo: "SEA"
+      }
+    });
+
+    const response = await worker.fetch(req, env);
+    expect(response.status).toBe(202);
+    expect(JSON.parse(String(db.inserts[0]?.[7]))).toMatchObject({
+      network: {
+        asn: 16509,
+        asOrganization: "Amazon.com, Inc.",
+        country: "US",
+        colo: "SEA"
+      }
+    });
+  });
+
+  it("enforces per-IP rateLimit with 429 and Retry-After", async () => {
+    const { db, env } = makeEnv({
+      contact: {
+        ...baseConfig().contact,
+        rateLimit: { maxRequests: 2, windowSeconds: 60 }
+      }
+    });
+    const fullEnv = { ...env, IP_HASH_SECRET: "rate-limit-secret" };
+
+    const headers = { "CF-Connecting-IP": "203.0.113.10" };
+    const r1 = await worker.fetch(post({ email: testEmail(), message: "One", website: "" }, headers), fullEnv);
+    const r2 = await worker.fetch(post({ email: testEmail(), message: "Two", website: "" }, headers), fullEnv);
+    const r3 = await worker.fetch(post({ email: testEmail(), message: "Three", website: "" }, headers), fullEnv);
+
+    expect(r1.status).toBe(202);
+    expect(r2.status).toBe(202);
+    expect(r3.status).toBe(429);
+    expect(Number(r3.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect(r3.headers.get("access-control-allow-origin")).toBe("https://site.test");
+    expect(db.inserts).toHaveLength(2);
+  });
+
+  it("rejects minFillMs without challengeDifficulty in FORM_CONFIG", async () => {
+    const { env } = makeEnv({
+      contact: { ...baseConfig().contact, minFillMs: 3000 }
+    });
+
+    const response = await worker.fetch(
+      post({ email: testEmail(), message: "Hello", website: "" }),
+      env
+    );
+    expect(response.status).toBe(500);
+    await expect(response.json()).resolves.toMatchObject({
+      error: expect.stringContaining("minFillMs requires challengeDifficulty > 0")
     });
   });
 });

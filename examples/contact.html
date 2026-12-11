@@ -117,6 +117,46 @@
         }
       }
 
+      async function fetchAndSolveChallenge(challengeUrl) {
+        if (!challengeUrl || !window.crypto || !window.crypto.subtle) return null;
+        const challengeRes = await fetch(challengeUrl);
+        if (!challengeRes.ok) return null;
+        const ch = await challengeRes.json().catch(() => null);
+        if (!ch || !ch.required || !ch.salt || !(ch.difficulty > 0)) return null;
+        const nonce = await solveStamp(ch.salt, ch.difficulty);
+        const solution = {
+          salt: ch.salt,
+          difficulty: ch.difficulty,
+          expires_at: ch.expires_at,
+          signature: ch.signature,
+          nonce
+        };
+        if (typeof ch.issued_at === "number") {
+          solution.issued_at = ch.issued_at;
+        }
+        return solution;
+      }
+
+      const challengeUrl = form.action.replace(/\/submit\/([^/]+)$/, "/challenge/$1");
+      let challengePromise = null;
+      const interaction = { keydowns: 0, pastes: 0, focused: new Set() };
+
+      function ensureChallenge() {
+        if (!challengePromise && challengeUrl !== form.action) {
+          challengePromise = fetchAndSolveChallenge(challengeUrl).catch(() => null);
+        }
+        return challengePromise;
+      }
+
+      form.addEventListener("focusin", (event) => {
+        if (event.target && event.target.name) {
+          interaction.focused.add(event.target.name);
+        }
+        ensureChallenge();
+      });
+      form.addEventListener("keydown", () => { interaction.keydowns += 1; });
+      form.addEventListener("paste", () => { interaction.pastes += 1; });
+
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         setDateMinimums();
@@ -129,22 +169,22 @@
 
         try {
           const formData = new FormData(form);
-          const challengeUrl = form.action.replace(/\/submit\/([^/]+)$/, "/challenge/$1");
+          formData.set("interaction", JSON.stringify({
+            keydowns: interaction.keydowns,
+            pastes: interaction.pastes,
+            focusedFields: interaction.focused.size
+          }));
+
           if (challengeUrl !== form.action) {
-            const challengeRes = await fetch(challengeUrl);
-            if (challengeRes.ok) {
-              const ch = await challengeRes.json();
-              if (ch && ch.required && ch.salt && ch.difficulty > 0) {
-                const nonce = await solveStamp(ch.salt, ch.difficulty);
-                formData.set("challenge", JSON.stringify({
-                  salt: ch.salt,
-                  difficulty: ch.difficulty,
-                  expires_at: ch.expires_at,
-                  signature: ch.signature,
-                  nonce
-                }));
-              }
+            let challenge = await ensureChallenge();
+            if (challenge && challenge.expires_at <= Date.now() + 5000) {
+              challengePromise = null;
+              challenge = await ensureChallenge();
             }
+            if (challenge) {
+              formData.set("challenge", JSON.stringify(challenge));
+            }
+            challengePromise = null;
           }
 
           const response = await fetch(form.action, {
@@ -155,6 +195,9 @@
           if (response.ok) {
             form.reset();
             setDateMinimums();
+            interaction.keydowns = 0;
+            interaction.pastes = 0;
+            interaction.focused.clear();
             status.textContent = "Thanks, your message was sent.";
             return;
           }

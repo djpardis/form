@@ -11,7 +11,7 @@ A lightweight backend for embedded forms that need spam filtering, storage, and 
 
 `form` runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/), stores accepted submissions in [D1](https://developers.cloudflare.com/d1/), and can send notifications through [Resend](https://resend.com/).
 
-It returns JSON for same-page success states and supports origin allowlists, required fields, email validation, current-or-future date validation, honeypots, invisible proof-of-work challenges via `@djpardis/stamp`, Turnstile, and generic success responses for spam.
+It returns JSON for same-page success states and supports origin allowlists, required fields, email validation, current-or-future date validation, honeypots, invisible proof-of-work challenges and minimum fill-time checks via `@djpardis/stamp`, per-IP rate limiting, submission quarantine, Turnstile, and generic success responses for spam.
 
 ## Requirements
 

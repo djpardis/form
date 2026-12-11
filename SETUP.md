@@ -114,28 +114,46 @@ Production hostname lists should contain only production hostnames. Keep
 `localhost` in `allowedOrigins` for local form testing, but do not include it in
 `turnstileHostnames` for production deployments.
 
-### Proof-of-work challenge
+### Proof-of-work challenge, fill time, quarantine, and rate limits
 
-Set `challengeDifficulty` on a form (recommended `14`, range `1` to `22`) to
-require an invisible single-use SHA-256 proof-of-work challenge from
-`@djpardis/stamp` without adding a visible CAPTCHA widget:
+Set `challengeDifficulty` on a form (recommended `14` to `18`, range `1` to `22`)
+to require an invisible single-use SHA-256 proof-of-work challenge from
+`@djpardis/stamp` without adding a visible CAPTCHA widget. Add `minFillMs` (and
+optional `challengeTtlMs`, default 30 minutes when `minFillMs` is set) to have
+`@djpardis/stamp` sign `issued_at` and verify minimum elapsed fill time:
 
 ```json
 {
   "contact": {
     "allowedOrigins": ["https://example.com"],
     "requiredFields": ["email", "message"],
-    "challengeDifficulty": 14
+    "challengeDifficulty": 16,
+    "challengeTtlMs": 1800000,
+    "minFillMs": 3000,
+    "quarantineOnZeroInteraction": true,
+    "quarantinePhrases": ["cold email", "form outreach"],
+    "rateLimit": { "maxRequests": 5, "windowSeconds": 600 }
   }
 }
 ```
 
-Before submitting, the page requests `GET /challenge/:formId`, solves the
-returned challenge with Web Crypto (or `@djpardis/stamp/client`), and attaches
-the solution as `challenge` in the JSON body or `FormData`. Each solved salt is
-recorded in the `stamp_nonces` D1 table so it can be redeemed only once. Set
+When `minFillMs` is enabled, fetch and solve `GET /challenge/:formId` when the
+form opens or receives first focus rather than inside the submit handler, and
+preserve `issued_at` in the submitted `challenge` object. See
+`examples/contact.html` for a complete client example that also sends optional
+`interaction` counters (`keydowns`, `pastes`, `focusedFields`). Each solved salt
+is recorded in the `stamp_nonces` D1 table so it can be redeemed only once. Set
 `STAMP_SECRET` as a Worker secret when enabling `challengeDifficulty` (if unset,
 the Worker falls back to a domain-separated key derived from `IP_HASH_SECRET`).
+
+Soft spam signals (`too_fast` when elapsed fill time is below `minFillMs`,
+`quarantinePhrases`, and `quarantineOnZeroInteraction` when the client reported
+zero keydowns and zero pastes) store the submission in D1 with
+`status = 'quarantined'` instead of dropping it, suppress the notification
+email, and return `{ "ok": true }` without a submission ID. Network metadata
+from Cloudflare (`asn`, `asOrganization`, `country`, `colo`) and `fillMs` are
+recorded in `submissions.checks`. Per-IP `rateLimit` rules use the D1
+`rate_limits` table and return HTTP `429` with `Retry-After` when exceeded.
 
 ## Embedded form
 
@@ -291,14 +309,15 @@ they are not in `allowedOrigins`. Add the string `"localhost"` to
 
 ## Submission storage
 
-Accepted submissions are stored in the `submissions` D1 table. Spam submissions are rejected before the database insert.
+Accepted submissions are stored in the `submissions` D1 table with `status = 'accepted'`. Soft-flagged submissions (such as those below `minFillMs`, matching `quarantinePhrases`, or tripping `quarantineOnZeroInteraction`) are stored with `status = 'quarantined'` without sending notification emails. Hard spam rejections (honeypot, invalid challenge, `maxLinks`, `blockedPhrases`, Turnstile failure) are dropped before the database insert.
 
 IP addresses are not stored directly; when `IP_HASH_SECRET` is configured, the Worker stores only a salted hash.
 
 Useful D1 commands:
 
 ```bash
-npx wrangler d1 execute form_submissions --local --command "SELECT id, form_id, submitted_at, payload FROM submissions ORDER BY submitted_at DESC LIMIT 20"
+npx wrangler d1 execute form_submissions --local --command "SELECT id, form_id, status, submitted_at, payload FROM submissions ORDER BY submitted_at DESC LIMIT 20"
+npx wrangler d1 execute form_submissions --remote --command "SELECT id, form_id, submitted_at, checks, payload FROM submissions WHERE status = 'quarantined' ORDER BY submitted_at DESC LIMIT 20"
 npx wrangler d1 execute form_submissions --remote --command "DELETE FROM submissions WHERE id = 'SUBMISSION_ID'"
 npx wrangler d1 export form_submissions --remote --output submissions.sql
 ```

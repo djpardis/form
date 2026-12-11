@@ -1,6 +1,6 @@
 import {
   createChallenge as stampCreateChallenge,
-  verifyChallenge as stampVerifyChallenge,
+  verifyChallengeDetailed as stampVerifyChallengeDetailed,
   MAX_DIFFICULTY
 } from "@djpardis/stamp/server";
 
@@ -16,6 +16,11 @@ type Env = {
   NOTIFICATION_TIME_ZONE?: string;
 };
 
+type RateLimitConfig = {
+  maxRequests: number;
+  windowSeconds: number;
+};
+
 type FormConfig = {
   allowedOrigins: string[];
   requiredFields?: string[];
@@ -25,10 +30,15 @@ type FormConfig = {
   maxLinks?: number;
   honeypotFields?: string[];
   blockedPhrases?: string[];
+  quarantinePhrases?: string[];
+  quarantineOnZeroInteraction?: boolean;
   turnstile?: boolean;
   turnstileAction?: string;
   turnstileHostnames?: string[];
   challengeDifficulty?: number;
+  challengeTtlMs?: number;
+  minFillMs?: number;
+  rateLimit?: RateLimitConfig;
   requireBusinessEmail?: boolean;
   blockedEmailDomains?: string[];
   notification?: EmailNotificationConfig;
@@ -45,13 +55,40 @@ type EmailNotificationConfig = {
   replyToField?: string;
 };
 
+type InteractionSignals = {
+  keydowns?: number;
+  pastes?: number;
+  focusedFields?: number;
+};
+
+type NetworkSignals = {
+  asn?: number;
+  asOrganization?: string;
+  country?: string;
+  colo?: string;
+};
+
 type ParsedSubmission = {
   fields: Record<string, string>;
   turnstileToken?: string;
   challengeSolution?: unknown;
+  interaction?: InteractionSignals;
 };
 
+type SpamCheckResult =
+  | {
+      ok: true;
+      status: "accepted" | "quarantined";
+      quarantineReasons: string[];
+      checks: Record<string, unknown>;
+    }
+  | { ok: false; reason: string };
+
 const STAMP_DOMAIN = "form-pow-v1";
+const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_TIMED_CHALLENGE_TTL_MS = 30 * 60 * 1000;
+const MIN_CHALLENGE_TTL_MS = 10 * 1000;
+const MAX_CHALLENGE_TTL_MS = 60 * 60 * 1000;
 
 const DEFAULT_HONEYPOT_FIELDS = ["website", "url", "company"];
 
@@ -85,6 +122,7 @@ const RESERVED_FIELDS = new Set([
   "turnstileToken",
   "challenge",
   "stamp",
+  "interaction",
   "started_at",
   "submit"
 ]);
@@ -150,6 +188,20 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return json({ error: originCheck.reason }, 403, corsHeaders(request, config));
   }
 
+  const ipHash = await hashIp(request, env);
+  if (config.rateLimit) {
+    const rateCheck = await checkRateLimit(request, env, formId, ipHash, config.rateLimit);
+    if (!rateCheck.ok) {
+      const headers = corsHeaders(request, config);
+      headers.set("retry-after", String(rateCheck.retryAfterSec));
+      return json(
+        { error: "Too many submissions. Please try again later." },
+        429,
+        headers
+      );
+    }
+  }
+
   const submission = await parseSubmission(request);
   const validation = validateSubmission(submission, config);
   if (!validation.ok) {
@@ -167,13 +219,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
-  const ipHash = await hashIp(request, env);
   const userAgent = request.headers.get("user-agent");
 
   await env.DB.prepare(
     `INSERT INTO submissions
-      (id, form_id, submitted_at, origin, ip_hash, user_agent, payload, checks)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      (id, form_id, submitted_at, origin, ip_hash, user_agent, payload, checks, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
@@ -183,9 +234,19 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       ipHash,
       userAgent,
       JSON.stringify(submission.fields),
-      JSON.stringify(spamCheck.checks)
+      JSON.stringify(spamCheck.checks),
+      spamCheck.status
     )
     .run();
+
+  if (spamCheck.status === "quarantined") {
+    console.warn("Submission quarantined", {
+      formId,
+      id,
+      reasons: spamCheck.quarantineReasons
+    });
+    return spamAcceptedResponse(request, config);
+  }
 
   await sendNotificationEmail(env, formId, config, submission, id, now);
 
@@ -220,6 +281,15 @@ function resolveStampSecret(env: Env): string {
   return env.STAMP_SECRET?.trim() || env.IP_HASH_SECRET?.trim() || "";
 }
 
+function resolveChallengeTtlMs(config: FormConfig): number {
+  if (config.challengeTtlMs !== undefined) {
+    return config.challengeTtlMs;
+  }
+  return (config.minFillMs ?? 0) > 0
+    ? DEFAULT_TIMED_CHALLENGE_TTL_MS
+    : DEFAULT_CHALLENGE_TTL_MS;
+}
+
 async function handleChallengeRequest(
   request: Request,
   env: Env,
@@ -246,9 +316,12 @@ async function handleChallengeRequest(
     throw new ConfigError("Missing STAMP_SECRET for form challenge");
   }
 
+  const ttlMs = resolveChallengeTtlMs(config);
   const challenge = await stampCreateChallenge({
     secret,
     difficulty,
+    ttlMs,
+    includeIssuedAt: (config.minFillMs ?? 0) > 0,
     domain: STAMP_DOMAIN
   });
 
@@ -285,6 +358,33 @@ function validateFormConfig(
   formId: string,
   config: Record<string, unknown>
 ): FormConfig {
+  const challengeDifficulty = optionalChallengeDifficulty(
+    config,
+    formId,
+    "challengeDifficulty"
+  );
+  const challengeTtlMs = optionalChallengeTtlMs(
+    config,
+    formId,
+    "challengeTtlMs"
+  );
+  const minFillMs = optionalNonNegativeInteger(config, formId, "minFillMs");
+
+  if (minFillMs !== undefined && minFillMs > 0) {
+    if (!(challengeDifficulty && challengeDifficulty > 0)) {
+      throw new ConfigError(
+        `Form "${formId}" minFillMs requires challengeDifficulty > 0`
+      );
+    }
+
+    const effectiveTtlMs = challengeTtlMs ?? DEFAULT_TIMED_CHALLENGE_TTL_MS;
+    if (minFillMs >= effectiveTtlMs) {
+      throw new ConfigError(
+        `Form "${formId}" minFillMs must be less than challengeTtlMs`
+      );
+    }
+  }
+
   return {
     allowedOrigins: requiredStringArray(config, formId, "allowedOrigins"),
     requiredFields: optionalStringArray(config, formId, "requiredFields"),
@@ -294,10 +394,19 @@ function validateFormConfig(
     maxLinks: optionalNonNegativeInteger(config, formId, "maxLinks"),
     honeypotFields: optionalStringArray(config, formId, "honeypotFields"),
     blockedPhrases: optionalStringArray(config, formId, "blockedPhrases"),
+    quarantinePhrases: optionalStringArray(config, formId, "quarantinePhrases"),
+    quarantineOnZeroInteraction: optionalBoolean(
+      config,
+      formId,
+      "quarantineOnZeroInteraction"
+    ),
     turnstile: optionalBoolean(config, formId, "turnstile"),
     turnstileAction: optionalString(config, formId, "turnstileAction"),
     turnstileHostnames: optionalStringArray(config, formId, "turnstileHostnames"),
-    challengeDifficulty: optionalChallengeDifficulty(config, formId, "challengeDifficulty"),
+    challengeDifficulty,
+    challengeTtlMs,
+    minFillMs,
+    rateLimit: optionalRateLimit(config, formId),
     requireBusinessEmail: optionalBoolean(config, formId, "requireBusinessEmail"),
     blockedEmailDomains: optionalStringArray(config, formId, "blockedEmailDomains"),
     notification: optionalNotification(config, formId)
@@ -318,6 +427,66 @@ function optionalChallengeDifficulty(
   }
 
   return value;
+}
+
+function optionalChallengeTtlMs(
+  config: Record<string, unknown>,
+  formId: string,
+  key: string
+): number | undefined {
+  const value = optionalNonNegativeInteger(config, formId, key);
+
+  if (
+    value !== undefined &&
+    (value < MIN_CHALLENGE_TTL_MS || value > MAX_CHALLENGE_TTL_MS)
+  ) {
+    throw new ConfigError(
+      `Form "${formId}" ${key} must be between ${MIN_CHALLENGE_TTL_MS} and ${MAX_CHALLENGE_TTL_MS}`
+    );
+  }
+
+  return value;
+}
+
+function optionalRateLimit(
+  config: Record<string, unknown>,
+  formId: string
+): RateLimitConfig | undefined {
+  const value = config.rateLimit;
+
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (!isRecord(value)) {
+    throw new ConfigError(`Form "${formId}" rateLimit must be a JSON object`);
+  }
+
+  const maxRequests = value.maxRequests;
+  const windowSeconds = value.windowSeconds;
+
+  if (
+    typeof maxRequests !== "number" ||
+    !Number.isInteger(maxRequests) ||
+    maxRequests < 1
+  ) {
+    throw new ConfigError(
+      `Form "${formId}" rateLimit.maxRequests must be a positive integer`
+    );
+  }
+
+  if (
+    typeof windowSeconds !== "number" ||
+    !Number.isInteger(windowSeconds) ||
+    windowSeconds < 10 ||
+    windowSeconds > 86_400
+  ) {
+    throw new ConfigError(
+      `Form "${formId}" rateLimit.windowSeconds must be an integer between 10 and 86400`
+    );
+  }
+
+  return { maxRequests, windowSeconds };
 }
 
 function optionalNotification(
@@ -489,10 +658,37 @@ async function parseSubmission(request: Request): Promise<ParsedSubmission> {
   throw new Error("Unsupported content type");
 }
 
+function parseInteractionSignals(raw: unknown): InteractionSignals | undefined {
+  let obj: unknown = raw;
+
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (!isRecord(obj)) return undefined;
+
+  const result: InteractionSignals = {};
+  for (const key of ["keydowns", "pastes", "focusedFields"] as const) {
+    const value = obj[key];
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+      result[key] = value;
+    }
+  }
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 function normalizeFields(body: Record<string, unknown>): ParsedSubmission {
   const fields: Record<string, string> = {};
   let turnstileToken: string | undefined;
   let challengeSolution: unknown;
+  let interaction: InteractionSignals | undefined;
 
   for (const [key, value] of Object.entries(body)) {
     if (key === "challenge" || key === "stamp") {
@@ -511,6 +707,11 @@ function normalizeFields(body: Record<string, unknown>): ParsedSubmission {
       continue;
     }
 
+    if (key === "interaction") {
+      interaction = parseInteractionSignals(value);
+      continue;
+    }
+
     const stringValue = String(value ?? "").trim();
 
     if (key === "cf-turnstile-response" || key === "turnstileToken") {
@@ -523,7 +724,7 @@ function normalizeFields(body: Record<string, unknown>): ParsedSubmission {
     }
   }
 
-  return { fields, turnstileToken, challengeSolution };
+  return { fields, turnstileToken, challengeSolution, interaction };
 }
 
 function validateSubmission(
@@ -635,15 +836,74 @@ function isTodayOrFutureDate(value: string): boolean {
   return value >= new Date().toISOString().slice(0, 10);
 }
 
+function extractNetworkSignals(request: Request): NetworkSignals | undefined {
+  const cf = (request as Request & { cf?: Record<string, unknown> }).cf;
+  if (!isRecord(cf)) return undefined;
+
+  const network: NetworkSignals = {};
+  if (typeof cf.asn === "number" && Number.isInteger(cf.asn)) {
+    network.asn = cf.asn;
+  }
+  if (typeof cf.asOrganization === "string" && cf.asOrganization.trim() !== "") {
+    network.asOrganization = cf.asOrganization;
+  }
+  if (typeof cf.country === "string" && cf.country.trim() !== "") {
+    network.country = cf.country;
+  }
+  if (typeof cf.colo === "string" && cf.colo.trim() !== "") {
+    network.colo = cf.colo;
+  }
+
+  return Object.keys(network).length > 0 ? network : undefined;
+}
+
+async function checkRateLimit(
+  request: Request,
+  env: Env,
+  formId: string,
+  ipHash: string | null,
+  rateLimit: RateLimitConfig
+): Promise<{ ok: true } | { ok: false; retryAfterSec: number }> {
+  const now = Date.now();
+  const windowMs = rateLimit.windowSeconds * 1000;
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const network = extractNetworkSignals(request);
+  const subject = ipHash ?? `anon:${network?.colo ?? "na"}`;
+  const bucketKey = `rl:${formId}:${subject}:${windowStart}`;
+  const expiresAt = windowStart + windowMs * 2;
+
+  await env.DB.prepare("DELETE FROM rate_limits WHERE expires_at < ?")
+    .bind(now)
+    .run();
+
+  const row = await env.DB.prepare(
+    `INSERT INTO rate_limits (bucket_key, hit_count, expires_at)
+     VALUES (?, 1, ?)
+     ON CONFLICT(bucket_key) DO UPDATE SET hit_count = hit_count + 1
+     RETURNING hit_count`
+  )
+    .bind(bucketKey, expiresAt)
+    .first<{ hit_count: number }>();
+
+  const count = row?.hit_count ?? 0;
+  if (count > rateLimit.maxRequests) {
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((windowStart + windowMs - now) / 1000)
+    );
+    return { ok: false, retryAfterSec };
+  }
+
+  return { ok: true };
+}
+
 async function checkSpam(
   request: Request,
   env: Env,
   _formId: string,
   config: FormConfig,
   submission: ParsedSubmission
-): Promise<
-  { ok: true; checks: Record<string, unknown> } | { ok: false; reason: string }
-> {
+): Promise<SpamCheckResult> {
   const honeypotFields = config.honeypotFields ?? DEFAULT_HONEYPOT_FIELDS;
   const filledHoneypot = honeypotFields.find((field) => submission.fields[field]);
   if (filledHoneypot) {
@@ -658,18 +918,25 @@ async function checkSpam(
     return { ok: false, reason: "blocked_phrase" };
   }
 
+  const quarantineReasons: string[] = [];
   const requiredDifficulty = config.challengeDifficulty ?? 0;
+  let challengeStatus: "verified" | "too_fast" | "disabled" = "disabled";
+  let fillMs: number | undefined;
+
   if (requiredDifficulty > 0) {
     const secret = resolveStampSecret(env);
     if (!secret) {
       return { ok: false, reason: "challenge_unconfigured" };
     }
 
-    const valid = await stampVerifyChallenge({
+    const ttlMs = resolveChallengeTtlMs(config);
+    const challengeResult = await stampVerifyChallengeDetailed({
       secret,
       requiredDifficulty,
       solution: submission.challengeSolution,
       domain: STAMP_DOMAIN,
+      maxFutureTtlMs: ttlMs + 60_000,
+      minAgeMs: config.minFillMs,
       consumeSalt: async (salt, expiresAt) => {
         await env.DB.prepare("DELETE FROM stamp_nonces WHERE expires_at < ?")
           .bind(Date.now())
@@ -683,8 +950,15 @@ async function checkSpam(
       }
     });
 
-    if (!valid) {
-      return { ok: false, reason: "challenge_failed" };
+    if (challengeResult.ok) {
+      challengeStatus = "verified";
+      fillMs = challengeResult.ageMs;
+    } else if (challengeResult.reason === "too_young") {
+      challengeStatus = "too_fast";
+      fillMs = challengeResult.ageMs;
+      quarantineReasons.push("too_fast");
+    } else {
+      return { ok: false, reason: `challenge_${challengeResult.reason}` };
     }
   }
 
@@ -712,12 +986,34 @@ async function checkSpam(
     verifiedTurnstile = turnstile;
   }
 
+  if (containsBlockedPhrase(submission.fields, config.quarantinePhrases ?? [])) {
+    quarantineReasons.push("quarantine_phrase");
+  }
+
+  if (
+    config.quarantineOnZeroInteraction === true &&
+    submission.interaction !== undefined &&
+    (submission.interaction.keydowns ?? 0) === 0 &&
+    (submission.interaction.pastes ?? 0) === 0
+  ) {
+    quarantineReasons.push("zero_interaction");
+  }
+
+  const network = extractNetworkSignals(request);
+  const status = quarantineReasons.length > 0 ? "quarantined" : "accepted";
+
   return {
     ok: true,
+    status,
+    quarantineReasons,
     checks: {
       honeypot: "clear",
       linkCount: countLinks(submission.fields),
-      challenge: requiredDifficulty > 0 ? "verified" : "disabled",
+      challenge: challengeStatus,
+      ...(fillMs !== undefined ? { fillMs } : {}),
+      ...(submission.interaction ? { interaction: submission.interaction } : {}),
+      ...(network ? { network } : {}),
+      ...(quarantineReasons.length > 0 ? { quarantineReasons } : {}),
       turnstile: turnstileRequired ? "verified" : "disabled",
       turnstileAction: verifiedTurnstile?.action,
       turnstileHostname: verifiedTurnstile?.hostname
