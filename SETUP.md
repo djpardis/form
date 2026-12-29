@@ -175,7 +175,10 @@ Set `notification.subject` inside each form's `FORM_CONFIG` when you need a cust
 
 To build the notification subject from a submitted field, set
 `notification.subjectField`. `subjectPrefix` is prepended when the submitted
-field is present, and `fallbackSubject` is used when it is blank:
+field is present, and `fallbackSubject` is used when it is blank. You can also
+set `notification.formLabel` to override the `Form:` line in the email footer
+and `notification.omitFields` to keep internal hidden fields in D1 without
+repeating them in the email body:
 
 ```json
 {
@@ -183,7 +186,9 @@ field is present, and `fallbackSubject` is used when it is blank:
     "notification": {
       "subjectField": "subject",
       "subjectPrefix": "example.com - ",
-      "fallbackSubject": "New message"
+      "fallbackSubject": "New message",
+      "formLabel": "General inquiry",
+      "omitFields": ["internal_source"]
     }
   }
 }

@@ -52,6 +52,8 @@ type EmailNotificationConfig = {
   subjectField?: string;
   subjectPrefix?: string;
   fallbackSubject?: string;
+  formLabel?: string;
+  omitFields?: string[];
   replyToField?: string;
 };
 
@@ -509,6 +511,8 @@ function optionalNotification(
     subjectField: optionalString(value, formId, "subjectField"),
     subjectPrefix: optionalString(value, formId, "subjectPrefix"),
     fallbackSubject: optionalString(value, formId, "fallbackSubject"),
+    formLabel: optionalString(value, formId, "formLabel"),
+    omitFields: optionalStringArray(value, formId, "omitFields"),
     replyToField: optionalString(value, formId, "replyToField")
   };
 }
@@ -1114,7 +1118,8 @@ async function sendNotificationEmail(
     submissionId,
     submittedAt,
     submission.fields,
-    env.NOTIFICATION_TIME_ZONE
+    env.NOTIFICATION_TIME_ZONE,
+    config.notification
   );
 
   try {
@@ -1168,20 +1173,41 @@ function formatEmailBody(
   submissionId: string,
   submittedAt: string,
   fields: Record<string, string>,
-  timeZone?: string
+  timeZone?: string,
+  notification?: EmailNotificationConfig
 ): string {
-  const fieldLines = Object.entries(fields)
-    .filter(([, value]) => value.trim() !== "")
-    .map(([key, value]) => `${formatLabel(key)}:\n${value}`)
-    .join("\n\n");
+  const omitFields = new Set(notification?.omitFields ?? []);
+  const entries = Object.entries(fields).filter(
+    ([key, value]) => !omitFields.has(key) && value.trim() !== ""
+  );
 
-  return [
-    `Form: ${formatLabel(formId)}`,
-    `Submission ID: ${submissionId}`,
+  const parts: string[] = [];
+  let prevMultiline = false;
+  for (const [key, rawValue] of entries) {
+    const value = rawValue.trim();
+    const isMultiline = value.includes("\n");
+    const formatted = isMultiline
+      ? `${formatLabel(key)}:\n${value}`
+      : `${formatLabel(key)}: ${value}`;
+    if (parts.length > 0) {
+      parts.push(isMultiline || prevMultiline ? "\n\n" : "\n");
+    }
+    parts.push(formatted);
+    prevMultiline = isMultiline;
+  }
+
+  const formLabel = notification?.formLabel?.trim() || formatLabel(formId);
+  const metaLines = [
+    `Form: ${formLabel}`,
     `Submitted at: ${formatSubmittedAt(submittedAt, timeZone)}`,
-    "",
-    fieldLines
-  ].join("\n");
+    `Submission ID: ${submissionId}`
+  ];
+
+  if (parts.length === 0) {
+    return metaLines.join("\n");
+  }
+
+  return [parts.join(""), "", "---", ...metaLines].join("\n");
 }
 
 function formatLabel(value: string): string {

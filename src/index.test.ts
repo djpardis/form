@@ -95,6 +95,8 @@ function baseConfig() {
             subjectField?: string;
             subjectPrefix?: string;
             fallbackSubject?: string;
+            formLabel?: string;
+            omitFields?: string[];
             replyToField?: string;
           }
         | undefined
@@ -620,9 +622,54 @@ describe("form Worker", () => {
     expect(fetchSpy).toHaveBeenCalledOnce();
     const request = fetchSpy.mock.calls[0]?.[1] as RequestInit;
     const body = JSON.parse(String(request.body));
-    expect(body.text).toContain("ID number:\n12345");
-    expect(body.text).toContain("CRM tool:\nExample CRM");
-    expect(body.text).toContain("URL:\nhttps://example.com");
+    expect(body.text).toContain("ID number: 12345");
+    expect(body.text).toContain("CRM tool: Example CRM");
+    expect(body.text).toContain("URL: https://example.com");
+  });
+
+  it("places fields before metadata, formats multiline values as blocks, and honors formLabel and omitFields", async () => {
+    const { db, env } = makeEnv({
+      contact: {
+        ...baseConfig().contact,
+        notification: {
+          formLabel: "Partner application",
+          omitFields: ["internal_tag"]
+        }
+      }
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      })
+    );
+
+    const response = await worker.fetch(
+      post({
+        full_name: "Alex",
+        email: testEmail(),
+        message: "Line one\nLine two",
+        internal_tag: "hidden-from-email",
+        website: ""
+      }),
+      {
+        ...env,
+        RESEND_API_KEY: "re_test_key",
+        NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+        EMAIL_FROM: "PRIVATE_VERIFIED_SENDER"
+      }
+    );
+
+    expect(response.status).toBe(202);
+    expect(db.inserts).toHaveLength(1);
+    expect(JSON.stringify(db.inserts[0])).toContain("hidden-from-email");
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    const request = fetchSpy.mock.calls[0]?.[1] as RequestInit;
+    const body = JSON.parse(String(request.body));
+    expect(body.text).toContain("Full name: Alex\nEmail:");
+    expect(body.text).toContain("\n\nMessage:\nLine one\nLine two\n\n---\nForm: Partner application\n");
+    expect(body.text).not.toContain("Internal tag");
+    expect(body.text).not.toContain("hidden-from-email");
   });
 
   it("uses a form-specific notification subject", async () => {
