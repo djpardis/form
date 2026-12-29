@@ -118,6 +118,10 @@ const FREE_EMAIL_DOMAINS = new Set([
   "mailinator.com", "guerrillamail.com", "10minutemail.com", "trashmail.com",
   "yopmail.com", "temp-mail.org", "getnada.com", "dispostable.com"
 ]);
+const MAX_NOTIFICATION_ATTEMPTS = 96;
+const NOTIFICATION_RETRY_BATCH_SIZE = 20;
+const MAX_NOTIFICATION_ERROR_LENGTH = 500;
+
 const RESERVED_FIELDS = new Set([
   "_subject",
   "cf-turnstile-response",
@@ -147,6 +151,14 @@ export default {
 
       console.error(error);
       return json({ error: "Internal server error" }, 500);
+    }
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    try {
+      await retryFailedNotifications(env);
+    } catch (error) {
+      console.error("Scheduled notification retry failed", error);
     }
   }
 };
@@ -222,11 +234,15 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   const now = new Date().toISOString();
   const id = crypto.randomUUID();
   const userAgent = request.headers.get("user-agent");
+  const initialNotificationStatus =
+    spamCheck.status === "accepted" && shouldAttemptNotification(env, config)
+      ? "pending"
+      : "skipped";
 
   await env.DB.prepare(
     `INSERT INTO submissions
-      (id, form_id, submitted_at, origin, ip_hash, user_agent, payload, checks, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      (id, form_id, submitted_at, origin, ip_hash, user_agent, payload, checks, status, notification_status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
@@ -237,7 +253,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       userAgent,
       JSON.stringify(submission.fields),
       JSON.stringify(spamCheck.checks),
-      spamCheck.status
+      spamCheck.status,
+      initialNotificationStatus
     )
     .run();
 
@@ -1089,6 +1106,14 @@ function containsBlockedPhrase(
   return blockedPhrases.some((phrase) => haystack.includes(phrase.toLowerCase()));
 }
 
+function shouldAttemptNotification(env: Env, config: FormConfig): boolean {
+  if (config.notification?.enabled === false) {
+    return false;
+  }
+
+  return Boolean(env.RESEND_API_KEY && env.NOTIFICATION_TO && env.EMAIL_FROM);
+}
+
 async function sendNotificationEmail(
   env: Env,
   formId: string,
@@ -1096,9 +1121,9 @@ async function sendNotificationEmail(
   submission: ParsedSubmission,
   submissionId: string,
   submittedAt: string
-): Promise<void> {
+): Promise<"sent" | "failed" | "skipped"> {
   if (config.notification?.enabled === false) {
-    return;
+    return "skipped";
   }
 
   if (!env.RESEND_API_KEY || !env.NOTIFICATION_TO || !env.EMAIL_FROM) {
@@ -1107,7 +1132,7 @@ async function sendNotificationEmail(
       hasNotificationTo: Boolean(env.NOTIFICATION_TO),
       hasEmailFrom: Boolean(env.EMAIL_FROM)
     });
-    return;
+    return "skipped";
   }
 
   const replyToField = config.notification?.replyToField ?? "email";
@@ -1140,12 +1165,150 @@ async function sendNotificationEmail(
 
     const responseText = await response.text();
     if (!response.ok) {
+      const errorMessage = `HTTP ${response.status}: ${responseText}`.slice(
+        0,
+        MAX_NOTIFICATION_ERROR_LENGTH
+      );
       console.error("Notification email failed", responseText);
-    } else {
-      console.log("Notification email accepted", responseText);
+      await recordNotificationFailure(env, submissionId, errorMessage);
+      return "failed";
     }
+
+    console.log("Notification email accepted", responseText);
+    await recordNotificationSent(env, submissionId);
+    return "sent";
   } catch (error) {
+    const message = (
+      error instanceof Error ? error.message : String(error)
+    ).slice(0, MAX_NOTIFICATION_ERROR_LENGTH);
     console.error("Notification email failed", error);
+    await recordNotificationFailure(env, submissionId, message);
+    return "failed";
+  }
+}
+
+async function recordNotificationSent(
+  env: Env,
+  submissionId: string
+): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `UPDATE submissions
+       SET notification_status = 'sent',
+           notification_attempts = notification_attempts + 1,
+           notification_error = NULL,
+           notified_at = ?
+       WHERE id = ?`
+    )
+      .bind(new Date().toISOString(), submissionId)
+      .run();
+  } catch (error) {
+    console.error("Failed to record notification sent status", error);
+  }
+}
+
+async function recordNotificationFailure(
+  env: Env,
+  submissionId: string,
+  errorMessage: string
+): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `UPDATE submissions
+       SET notification_status = 'failed',
+           notification_attempts = notification_attempts + 1,
+           notification_error = ?
+       WHERE id = ?`
+    )
+      .bind(errorMessage, submissionId)
+      .run();
+  } catch (error) {
+    console.error("Failed to record notification failure status", error);
+  }
+}
+
+async function recordNotificationSkipped(
+  env: Env,
+  submissionId: string
+): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `UPDATE submissions
+       SET notification_status = 'skipped'
+       WHERE id = ?`
+    )
+      .bind(submissionId)
+      .run();
+  } catch (error) {
+    console.error("Failed to record notification skipped status", error);
+  }
+}
+
+type PendingNotificationRow = {
+  id: string;
+  form_id: string;
+  submitted_at: string;
+  payload: string;
+};
+
+async function retryFailedNotifications(env: Env): Promise<void> {
+  if (!env.RESEND_API_KEY || !env.NOTIFICATION_TO || !env.EMAIL_FROM) {
+    return;
+  }
+
+  const forms = parseFormConfig(env.FORM_CONFIG);
+  const { results } = await env.DB.prepare(
+    `SELECT id, form_id, submitted_at, payload
+     FROM submissions
+     WHERE status = 'accepted'
+       AND notification_status IN ('pending', 'failed')
+       AND notification_attempts < ?
+     ORDER BY submitted_at ASC
+     LIMIT ?`
+  )
+    .bind(MAX_NOTIFICATION_ATTEMPTS, NOTIFICATION_RETRY_BATCH_SIZE)
+    .all<PendingNotificationRow>();
+
+  for (const row of results ?? []) {
+    const config = forms[row.form_id];
+    if (!config || config.notification?.enabled === false) {
+      await recordNotificationSkipped(env, row.id);
+      continue;
+    }
+
+    let fields: Record<string, string>;
+    try {
+      const parsed: unknown = JSON.parse(row.payload);
+      if (!isRecord(parsed)) {
+        throw new Error("Stored payload is not a JSON object");
+      }
+      fields = Object.fromEntries(
+        Object.entries(parsed).map(([k, v]) => [k, typeof v === "string" ? v : String(v ?? "")])
+      );
+    } catch (error) {
+      const message = (
+        error instanceof Error ? error.message : "Invalid stored payload JSON"
+      ).slice(0, MAX_NOTIFICATION_ERROR_LENGTH);
+      await env.DB.prepare(
+        `UPDATE submissions
+         SET notification_status = 'failed',
+             notification_attempts = ?,
+             notification_error = ?
+         WHERE id = ?`
+      )
+        .bind(MAX_NOTIFICATION_ATTEMPTS, message, row.id)
+        .run();
+      continue;
+    }
+
+    await sendNotificationEmail(
+      env,
+      row.form_id,
+      config,
+      { fields },
+      row.id,
+      row.submitted_at
+    );
   }
 }
 

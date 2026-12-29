@@ -2,6 +2,9 @@ name = "form"
 main = "src/index.ts"
 compatibility_date = "2026-05-18"
 
+[triggers]
+crons = ["*/15 * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "form_submissions"

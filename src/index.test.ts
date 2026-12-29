@@ -4,8 +4,21 @@ import worker from "./index";
 
 type WorkerEnv = Parameters<typeof worker.fetch>[1];
 
+type MockSubmissionRow = {
+  id: string;
+  form_id: string;
+  submitted_at: string;
+  payload: string;
+  status: string;
+  notification_status: string;
+  notification_attempts: number;
+  notification_error: string | null;
+  notified_at: string | null;
+};
+
 class MockD1 {
   inserts: unknown[][] = [];
+  submissions = new Map<string, MockSubmissionRow>();
   nonces = new Map<string, number>();
   rateLimits = new Map<string, { count: number; expiresAt: number }>();
 
@@ -36,6 +49,65 @@ class MockD1 {
             this.nonces.set(salt, expiresAt);
             return { meta: { changes: 1 } };
           }
+          if (sql.includes("INSERT INTO submissions")) {
+            this.inserts.push(values);
+            const id = String(values[0]);
+            this.submissions.set(id, {
+              id,
+              form_id: String(values[1]),
+              submitted_at: String(values[2]),
+              payload: String(values[6]),
+              status: String(values[8]),
+              notification_status: String(values[9] ?? "legacy"),
+              notification_attempts: 0,
+              notification_error: null,
+              notified_at: null
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("SET notification_status = 'sent'")) {
+            const notifiedAt = String(values[0]);
+            const id = String(values[1]);
+            const row = this.submissions.get(id);
+            if (row) {
+              row.notification_status = "sent";
+              row.notification_attempts += 1;
+              row.notification_error = null;
+              row.notified_at = notifiedAt;
+            }
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (sql.includes("SET notification_status = 'failed'") && sql.includes("notification_attempts = ?")) {
+            const attempts = Number(values[0]);
+            const errorMessage = String(values[1]);
+            const id = String(values[2]);
+            const row = this.submissions.get(id);
+            if (row) {
+              row.notification_status = "failed";
+              row.notification_attempts = attempts;
+              row.notification_error = errorMessage;
+            }
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (sql.includes("SET notification_status = 'failed'")) {
+            const errorMessage = String(values[0]);
+            const id = String(values[1]);
+            const row = this.submissions.get(id);
+            if (row) {
+              row.notification_status = "failed";
+              row.notification_attempts += 1;
+              row.notification_error = errorMessage;
+            }
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (sql.includes("SET notification_status = 'skipped'")) {
+            const id = String(values[0]);
+            const row = this.submissions.get(id);
+            if (row) {
+              row.notification_status = "skipped";
+            }
+            return { meta: { changes: row ? 1 : 0 } };
+          }
           this.inserts.push(values);
           return { meta: { changes: 1 } };
         },
@@ -49,6 +121,30 @@ class MockD1 {
             return { hit_count: count };
           }
           return null;
+        },
+        all: async () => {
+          if (sql.includes("FROM submissions") && sql.includes("notification_status IN ('pending', 'failed')")) {
+            const maxAttempts = Number(values[0]);
+            const limit = Number(values[1]);
+            const results = Array.from(this.submissions.values())
+              .filter(
+                (row) =>
+                  row.status === "accepted" &&
+                  (row.notification_status === "pending" ||
+                    row.notification_status === "failed") &&
+                  row.notification_attempts < maxAttempts
+              )
+              .sort((a, b) => a.submitted_at.localeCompare(b.submitted_at))
+              .slice(0, limit)
+              .map(({ id, form_id, submitted_at, payload }) => ({
+                id,
+                form_id,
+                submitted_at,
+                payload
+              }));
+            return { results };
+          }
+          return { results: [] };
         }
       })
     };
@@ -1227,5 +1323,130 @@ describe("form Worker", () => {
     await expect(response.json()).resolves.toMatchObject({
       error: expect.stringContaining("minFillMs requires challengeDifficulty > 0")
     });
+  });
+
+  it("records notification_status = sent in D1 when Resend accepts", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ id: "email-ok-1" }), { status: 200 }));
+
+    const { db, env } = makeEnv();
+    const response = await worker.fetch(
+      post({ email: testEmail(), message: "Hello", website: "" }),
+      {
+        ...env,
+        RESEND_API_KEY: "resend-key",
+        NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+        EMAIL_FROM: "PRIVATE_VERIFIED_SENDER"
+      }
+    );
+
+    expect(response.status).toBe(202);
+    const body = (await response.json()) as { id: string };
+    const row = db.submissions.get(body.id);
+    expect(row).toMatchObject({
+      status: "accepted",
+      notification_status: "sent",
+      notification_attempts: 1,
+      notification_error: null
+    });
+    expect(row?.notified_at).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("records notification_status = failed and retries via scheduled handler", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ statusCode: 401, message: "API key is invalid" }), {
+          status: 401
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: "email-retry-ok" }), { status: 200 })
+      );
+
+    const { db, env } = makeEnv();
+    const fullEnv = {
+      ...env,
+      RESEND_API_KEY: "resend-key",
+      NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+      EMAIL_FROM: "PRIVATE_VERIFIED_SENDER"
+    };
+
+    const response = await worker.fetch(
+      post({ email: testEmail(), message: "Please follow up", website: "" }),
+      fullEnv
+    );
+    expect(response.status).toBe(202);
+    const body = (await response.json()) as { id: string };
+
+    expect(db.submissions.get(body.id)).toMatchObject({
+      status: "accepted",
+      notification_status: "failed",
+      notification_attempts: 1,
+      notified_at: null
+    });
+    expect(db.submissions.get(body.id)?.notification_error).toContain("HTTP 401");
+
+    await worker.scheduled({} as ScheduledController, fullEnv);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(db.submissions.get(body.id)).toMatchObject({
+      notification_status: "sent",
+      notification_attempts: 2,
+      notification_error: null
+    });
+    expect(db.submissions.get(body.id)?.notified_at).toBeTruthy();
+  });
+
+  it("ignores legacy, quarantined, skipped, and exhausted rows in scheduled retries", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ id: "email-ok" }), { status: 200 }));
+
+    const { db, env } = makeEnv();
+    db.submissions.set("legacy-row", {
+      id: "legacy-row",
+      form_id: "contact",
+      submitted_at: "2026-01-01T00:00:00.000Z",
+      payload: JSON.stringify({ email: testEmail(), message: "Old" }),
+      status: "accepted",
+      notification_status: "legacy",
+      notification_attempts: 0,
+      notification_error: null,
+      notified_at: null
+    });
+    db.submissions.set("quarantined-row", {
+      id: "quarantined-row",
+      form_id: "contact",
+      submitted_at: "2026-01-02T00:00:00.000Z",
+      payload: JSON.stringify({ email: testEmail(), message: "Spam" }),
+      status: "quarantined",
+      notification_status: "failed",
+      notification_attempts: 0,
+      notification_error: null,
+      notified_at: null
+    });
+    db.submissions.set("exhausted-row", {
+      id: "exhausted-row",
+      form_id: "contact",
+      submitted_at: "2026-01-03T00:00:00.000Z",
+      payload: JSON.stringify({ email: testEmail(), message: "Too many" }),
+      status: "accepted",
+      notification_status: "failed",
+      notification_attempts: 96,
+      notification_error: "HTTP 401",
+      notified_at: null
+    });
+
+    await worker.scheduled({} as ScheduledController, {
+      ...env,
+      RESEND_API_KEY: "resend-key",
+      NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+      EMAIL_FROM: "PRIVATE_VERIFIED_SENDER"
+    });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

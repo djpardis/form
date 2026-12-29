@@ -202,8 +202,17 @@ it, notifications use the stored UTC timestamp.
 
 The JSON response confirms that the Worker accepted the submission. It does not
 prove that the notification email reached the inbox. The Worker stores accepted
-submissions before it calls Resend, and notification errors are written to the
-Worker log as `Notification email failed`.
+submissions before it calls Resend, records `notification_status` (`pending`,
+`sent`, `failed`, or `skipped`), `notification_attempts`, `notification_error`,
+and `notified_at` on each row in D1, and writes errors to the Worker log as
+`Notification email failed`.
+
+When `[triggers]` configures a Cron Trigger (for example `*/15 * * * *`), the
+Worker's `scheduled` handler automatically retries accepted submissions with
+`notification_status IN ('pending', 'failed')` up to 96 attempts (24 hours on a
+15-minute schedule) so transient provider outages or key rotations recover
+without losing notifications. Historical rows created before migration `0004`
+default to `notification_status = 'legacy'` and are never re-sent by the cron.
 
 After configuring a new form or sender, test both parts:
 
