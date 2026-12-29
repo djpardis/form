@@ -685,7 +685,8 @@ describe("form Worker", () => {
     const body = JSON.parse(String(request.body));
     expect(body.text).not.toContain("Website:");
     expect(body.text).not.toContain("(blank)");
-    expect(body.html).toBeUndefined();
+    expect(body.html).toContain("<!doctype html>");
+    expect(body.html).not.toContain("Website");
   });
 
   it("preserves field-name capitalization in notification labels", async () => {
@@ -1448,5 +1449,59 @@ describe("form Worker", () => {
     });
 
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends structured, escaped HTML alongside plain text to Resend", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ id: "email-html-1" }), { status: 200 }));
+
+    const { env } = makeEnv({
+      contact: {
+        ...baseConfig().contact,
+        requiredFields: ["full_name", "email", "site", "notes"],
+        emailFields: ["email"],
+        notification: {
+          formLabel: "Collab application",
+          omitFields: ["request_type"],
+          replyToField: "email"
+        }
+      }
+    });
+
+    const response = await worker.fetch(
+      post({
+        full_name: "Ada <Admin>",
+        email: testEmail(),
+        site: "https://example.org/mixes",
+        notes: "Line one\n<script>alert(1)</script>",
+        request_type: "hidden-flag",
+        website: ""
+      }),
+      {
+        ...env,
+        RESEND_API_KEY: "resend-key",
+        NOTIFICATION_TO: "PRIVATE_DESTINATION_ADDRESS",
+        EMAIL_FROM: "PRIVATE_VERIFIED_SENDER",
+        NOTIFICATION_TIME_ZONE: "America/Los_Angeles"
+      }
+    );
+
+    expect(response.status).toBe(202);
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    const requestInit = fetchSpy.mock.calls[0]?.[1] as { body?: string };
+    const payload = JSON.parse(requestInit.body ?? "{}") as {
+      text: string;
+      html: string;
+    };
+
+    expect(payload.text).toContain("Full name: Ada <Admin>");
+    expect(payload.html).toContain("<!doctype html>");
+    expect(payload.html).toContain("Collab application");
+    expect(payload.html).toContain("Ada &lt;Admin&gt;");
+    expect(payload.html).toContain('href="https://example.org/mixes"');
+    expect(payload.html).toContain("Line one<br>&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(payload.html).not.toContain("<script>");
+    expect(payload.html).not.toContain("hidden-flag");
   });
 });

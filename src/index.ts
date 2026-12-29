@@ -1146,6 +1146,14 @@ async function sendNotificationEmail(
     env.NOTIFICATION_TIME_ZONE,
     config.notification
   );
+  const html = formatEmailHtml(
+    formId,
+    submissionId,
+    submittedAt,
+    submission.fields,
+    env.NOTIFICATION_TIME_ZONE,
+    config.notification
+  );
 
   try {
     const response = await fetch("https://api.resend.com/emails", {
@@ -1159,6 +1167,7 @@ async function sendNotificationEmail(
         to: [env.NOTIFICATION_TO],
         subject,
         text,
+        html,
         reply_to: replyTo || undefined
       })
     });
@@ -1371,6 +1380,187 @@ function formatEmailBody(
   }
 
   return [parts.join(""), "", "---", ...metaLines].join("\n");
+}
+
+const FREEFORM_FIELD_NAMES = new Set([
+  "message",
+  "notes",
+  "note",
+  "needs",
+  "background",
+  "comments",
+  "comment",
+  "details",
+  "description"
+]);
+
+function formatEmailHtml(
+  formId: string,
+  submissionId: string,
+  submittedAt: string,
+  fields: Record<string, string>,
+  timeZone?: string,
+  notification?: EmailNotificationConfig
+): string {
+  const omitFields = new Set(notification?.omitFields ?? []);
+  const entries = Object.entries(fields)
+    .filter(([key, value]) => !omitFields.has(key) && value.trim() !== "")
+    .map(([key, value]) => [key, value.trim()] as const);
+
+  const formLabel = notification?.formLabel?.trim() || formatLabel(formId);
+  const timestamp = formatSubmittedAt(submittedAt, timeZone);
+
+  const nameEntry = entries.find(([key]) => {
+    const normalized = key.toLowerCase().replace(/[-_\s]+/g, "_");
+    return normalized === "full_name" || normalized === "name";
+  });
+  const replyToKey = notification?.replyToField ?? "email";
+  const emailEntry =
+    entries.find(([key]) => key === replyToKey) ??
+    entries.find(([key]) => key.toLowerCase() === "email");
+
+  const headerKeys = new Set<string>();
+  if (nameEntry) headerKeys.add(nameEntry[0]);
+  if (emailEntry) headerKeys.add(emailEntry[0]);
+
+  const shortRows: Array<readonly [string, string]> = [];
+  const longBlocks: Array<readonly [string, string]> = [];
+
+  for (const [key, value] of entries) {
+    if (headerKeys.has(key)) continue;
+    const normalizedKey = key.toLowerCase().replace(/[-_\s]+/g, "_");
+    const isLong =
+      value.includes("\n") ||
+      value.length > 100 ||
+      FREEFORM_FIELD_NAMES.has(normalizedKey);
+    if (isLong) {
+      longBlocks.push([key, value]);
+    } else {
+      shortRows.push([key, value]);
+    }
+  }
+
+  const headline = nameEntry?.[1] || emailEntry?.[1] || formLabel;
+  const sublineHtml =
+    emailEntry && emailEntry[1] !== headline
+      ? `<div style="margin-top:4px;font-size:14px;color:#52525b;">${renderHtmlValue(emailEntry[1])}</div>`
+      : emailEntry
+        ? `<div style="margin-top:4px;font-size:13px;color:#71717a;">Reply directly to respond</div>`
+        : "";
+
+  const shortRowsHtml =
+    shortRows.length > 0
+      ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-top:16px;border-top:1px solid #e4e4e7;">
+${shortRows
+  .map(
+    ([key, value]) => `        <tr>
+          <td style="padding:10px 14px 10px 0;width:34%;vertical-align:top;font-size:13px;font-weight:600;color:#52525b;border-bottom:1px solid #f4f4f5;">${escapeHtml(formatLabel(key))}</td>
+          <td style="padding:10px 0;vertical-align:top;font-size:14px;color:#18181b;border-bottom:1px solid #f4f4f5;word-break:break-word;">${renderHtmlValue(value)}</td>
+        </tr>`
+  )
+  .join("\n")}
+      </table>`
+      : "";
+
+  const longBlocksHtml = longBlocks
+    .map(
+      ([key, value]) => `      <div style="margin-top:18px;">
+        <div style="font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">${escapeHtml(formatLabel(key))}</div>
+        <div style="background:#fafafa;border:1px solid #e4e4e7;padding:14px 16px;font-size:14px;line-height:1.6;color:#18181b;word-break:break-word;">${renderHtmlValue(value)}</div>
+      </div>`
+    )
+    .join("\n");
+
+  const replyActionHtml =
+    emailEntry && isValidEmail(emailEntry[1])
+      ? `<div style="margin-top:20px;">
+        <a href="mailto:${escapeHtml(emailEntry[1])}" style="display:inline-block;padding:8px 14px;background:#18181b;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;">Reply to ${escapeHtml(nameEntry?.[1] || emailEntry[1])}</a>
+      </div>`
+      : "";
+
+  return `<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:20px 12px;background:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#18181b;-webkit-font-smoothing:antialiased;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e4e4e7;">
+      <tr>
+        <td style="padding:22px 24px 18px 24px;border-bottom:1px solid #e4e4e7;">
+          <div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;">${escapeHtml(formLabel)} &middot; ${escapeHtml(timestamp)}</div>
+          <div style="margin-top:6px;font-size:20px;font-weight:700;line-height:1.25;color:#18181b;">${escapeHtml(headline)}</div>
+          ${sublineHtml}
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:6px 24px 22px 24px;">
+          ${shortRowsHtml}
+          ${longBlocksHtml}
+          ${replyActionHtml}
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:12px 24px;background:#fafafa;border-top:1px solid #e4e4e7;font-size:11px;color:#71717a;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;">
+          Form: ${escapeHtml(formLabel)} &middot; ID: ${escapeHtml(submissionId)}
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderHtmlValue(value: string): string {
+  if (isValidEmail(value)) {
+    const escaped = escapeHtml(value);
+    return `<a href="mailto:${escaped}" style="color:#18181b;text-decoration:underline;">${escaped}</a>`;
+  }
+
+  const parts: string[] = [];
+  const tokenPattern = /(https?:\/\/[^\s<>"']+|[^\s<>"'@]+@[^\s<>"'@]+\.[^\s<>"'@]+)/g;
+  let lastIndex = 0;
+
+  for (const match of value.matchAll(tokenPattern)) {
+    const index = match.index ?? 0;
+    if (index > lastIndex) {
+      parts.push(escapeHtml(value.slice(lastIndex, index)));
+    }
+
+    const raw = match[0];
+    const trailingMatch = raw.match(/[.,;:!?)]+$/);
+    const token = trailingMatch ? raw.slice(0, -trailingMatch[0].length) : raw;
+    const trailing = trailingMatch ? trailingMatch[0] : "";
+
+    if (/^https?:\/\//i.test(token)) {
+      const escaped = escapeHtml(token);
+      parts.push(
+        `<a href="${escaped}" target="_blank" rel="noopener noreferrer" style="color:#18181b;text-decoration:underline;">${escaped}</a>`
+      );
+    } else if (isValidEmail(token)) {
+      const escaped = escapeHtml(token);
+      parts.push(
+        `<a href="mailto:${escaped}" style="color:#18181b;text-decoration:underline;">${escaped}</a>`
+      );
+    } else {
+      parts.push(escapeHtml(token));
+    }
+
+    if (trailing) {
+      parts.push(escapeHtml(trailing));
+    }
+    lastIndex = index + raw.length;
+  }
+
+  if (lastIndex < value.length) {
+    parts.push(escapeHtml(value.slice(lastIndex)));
+  }
+
+  return parts.join("").replace(/\r?\n/g, "<br>");
 }
 
 function formatLabel(value: string): string {
